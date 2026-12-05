@@ -1,0 +1,64 @@
+name: Build image
+on: [push]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+  IMAGE: ${{ github.event.repository.name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          # AlmaLinux's x86_64_v2 build also runs on CPUs without AVX2.
+          - platform: linux/amd64/v2
+            suffix: amd64-v2
+            runner: ubuntu-26.04
+          - platform: linux/arm64
+            suffix: arm64
+            runner: ubuntu-26.04-arm
+    env:
+      TAG: ${{ github.run_number }}-${{ matrix.suffix }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image
+        run: |
+          buildah build \
+            --platform "${{ matrix.platform }}" \
+            --build-arg IMAGE_REVISION="${{ github.sha }}" \
+            --build-arg IMAGE_BUILD="${{ github.run_number }}" \
+            --tag "$REGISTRY/$IMAGE:$TAG" \
+            --file Containerfile .
+
+      # Only main publishes. The hosts' Renovate takes any new numbered tag,
+      # so a branch build must never push one.
+      - name: Push image
+        if: github.ref == 'refs/heads/main'
+        run: |
+          buildah login --username "${{ github.actor }}" --password-stdin ghcr.io <<< "${{ github.token }}"
+          buildah push "$REGISTRY/$IMAGE:$TAG"
+
+  manifest:
+    name: Publish manifest list
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Create and push manifest list
+        run: |
+          src="docker://$REGISTRY/$IMAGE:${{ github.run_number }}"
+          buildah login --username "${{ github.actor }}" --password-stdin ghcr.io <<< "${{ github.token }}"
+          buildah manifest create base
+          buildah manifest add --variant v2 base "$src-amd64-v2"
+          buildah manifest add base "$src-arm64"
+          buildah manifest push --all base "docker://$REGISTRY/$IMAGE:${{ github.run_number }}"
+          buildah manifest push --all base "docker://$REGISTRY/$IMAGE:latest"

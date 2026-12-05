@@ -1,0 +1,15 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":dependencyDashboard"],
+  "timezone": "Pacific/Auckland",
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "description": "AlmaLinux tags a new build daily. Every bump rebuilds and reboots each host, so take one a week.",
+      "matchDepNames": ["quay.io/almalinuxorg/almalinux-bootc"],
+      "schedule": ["* 0-5 * * 1"]
+    }
+  ],
+  "automerge": true,
+  "platformAutomerge": false
+}

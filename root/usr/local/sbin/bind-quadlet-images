@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Build-time only. Links every quadlet into bootc's logically bound images, so
+# bootc pulls their images together with the host image. Each image build runs
+# this after copying in its own quadlets.
+set -euo pipefail
+
+mkdir -p /usr/lib/bootc/bound-images.d
+find /usr/share/containers/systemd \
+    \( -name '*.container' -o -name '*.image' \) \
+    -exec ln -sf -t /usr/lib/bootc/bound-images.d {} +
