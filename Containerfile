@@ -30,6 +30,11 @@ RUN mkdir -p /etc/bootc-secrets && \
 RUN dnf install -y tailscale && dnf clean all && \
     systemctl enable tailscaled.service tailscale-up.service
 
+# Personal Rex server for each account, reached over (Tailscale) SSH. Nothing
+# listens on the network.
+RUN dnf install -y rex && dnf clean all && \
+    systemctl --global enable rex.socket
+
 # Cockpit web console on :9090. Weak deps are off to keep out
 # cockpit-packagekit, which cannot update a bootc host.
 RUN dnf install -y --setopt=install_weak_deps=False \
