@@ -1,0 +1,15 @@
+[Unit]
+Description=Print the bootc-secrets age recipient and blob path to the console
+Requires=bootc-secrets-keygen.service
+After=bootc-secrets-keygen.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/usr/local/sbin/show-host-identity.sh
+# The console copy lets an operator read it without logging in.
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

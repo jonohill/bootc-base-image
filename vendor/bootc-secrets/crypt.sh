@@ -5,17 +5,17 @@
 #
 # The whole secrets directory is packed into a
 # tar.gz and age-encrypted to ONE binary blob (default: secrets.age).
-# It is encrypted to TWO recipients:
+# It is encrypted to TWO post-quantum recipients:
 #   - your personal age key (derived from $AGE_KEY) — so you can always
 #     decrypt/rotate locally
-#   - the host's public key (host.pub) — so the host can decrypt itself
-#     autonomously at boot (see install/download_secrets.sh)
+#   - the host's age recipient (host.recipient) — so the host can decrypt
+#     itself autonomously at boot (see install/download_secrets.sh)
 #
 # With --upload the blob is pushed to the object store at
-#   s3://$BUCKET/<host-key-fingerprint>/secrets
-# where the fingerprint is the host's SSH public key fingerprint (see
-# ssh_fingerprint below). The host computes the same path from its own key and
-# fetches the blob at boot.
+#   s3://$BUCKET/<recipient-fingerprint>/secrets
+# where the fingerprint is the base64url SHA-256 of the host's recipient (see
+# recipient_fingerprint below). The host computes the same path from its own
+# key and fetches the blob at boot.
 #
 # Run this from the root of the repo that owns the secrets, e.g.
 #   AGE_KEY="$(cat ~/age.key)" vendor/bootc-secrets/crypt.sh --encrypt --upload
@@ -25,8 +25,8 @@ set -euo pipefail
 # Directory holding the secrets (one subdirectory per service). Relative to
 # the current working directory by default so this works when vendored.
 SECRETS_DIR="${SECRETS_DIR:-secrets}"
-# Host public key file. The host decrypts using its matching private key.
-HOST_PUBKEY_FILE="${HOST_PUBKEY_FILE:-host.pub}"
+# The host's age recipient, as shown by show-host-identity at boot.
+HOST_RECIPIENT_FILE="${HOST_RECIPIENT_FILE:-host.recipient}"
 # Single encrypted output blob (tar.gz of $SECRETS_DIR, age-encrypted).
 OUTPUT_FILE="${OUTPUT_FILE:-secrets.age}"
 
@@ -39,17 +39,19 @@ and optionally upload it to S3/R2.
 Options:
     -e, --encrypt   Pack \$SECRETS_DIR into \$OUTPUT_FILE (tar.gz + age)
     -d, --decrypt   Decrypt \$OUTPUT_FILE and unpack it into \$SECRETS_DIR
-    -r, --rotate    Rotate (decrypt then re-encrypt with the current host key)
+    -r, --rotate    Rotate (decrypt then re-encrypt with the current host
+                    recipient)
     -u, --upload    Upload \$OUTPUT_FILE to s3://\$BUCKET/<fingerprint>/secrets
                     (may be combined with --encrypt/--rotate, or used alone to
                     upload an existing \$OUTPUT_FILE)
     -h, --help      Show this help message
 
 Environment Variables:
-    AGE_KEY          Required for encrypt/decrypt/rotate. The age private key.
-    SECRETS_DIR      Optional. Secrets directory (default: secrets).
-    HOST_PUBKEY_FILE Optional. Host public key file (default: host.pub).
-    OUTPUT_FILE      Optional. Encrypted blob path (default: secrets.age).
+    AGE_KEY             Required for encrypt/decrypt/rotate. The age private
+                        key. Must be post-quantum (age-keygen -pq) to encrypt.
+    SECRETS_DIR         Optional. Secrets directory (default: secrets).
+    HOST_RECIPIENT_FILE Optional. Host age recipient (default: host.recipient).
+    OUTPUT_FILE         Optional. Encrypted blob path (default: secrets.age).
 
   For --upload (uses the AWS CLI; reads standard AWS credentials from the env):
     BUCKET            Required. Target bucket name.
@@ -57,8 +59,8 @@ Environment Variables:
     AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ...  Standard AWS credentials.
 
 Files:
-    \$HOST_PUBKEY_FILE  Required for encrypt/rotate/upload. Lets the host
-                       decrypt, and provides the upload path fingerprint.
+    \$HOST_RECIPIENT_FILE  Required for encrypt/rotate/upload. Lets the host
+                          decrypt, and provides the upload path fingerprint.
 
 EOF
 }
@@ -108,21 +110,41 @@ if [[ -n "$OPERATION" ]] && [[ -z "${AGE_KEY:-}" ]]; then
     exit 1
 fi
 
-# host.pub is needed to encrypt for the host and to derive the upload path.
+AGE_MIN_VERSION=1.3.0
+if [[ -n "$OPERATION" ]]; then
+    age_version="$(age --version)"
+    age_version="${age_version#v}"
+    if [[ "$(printf '%s\n' "$AGE_MIN_VERSION" "$age_version" | sort -V | head -n1)" != "$AGE_MIN_VERSION" ]]; then
+        echo "Error: age $age_version is too old; post-quantum keys need $AGE_MIN_VERSION or later."
+        exit 1
+    fi
+fi
+
+# host.recipient is needed to encrypt for the host and to derive the upload path.
 if { [[ "$OPERATION" == "encrypt" || "$OPERATION" == "rotate" ]] || [[ "$UPLOAD" == true ]]; } \
-    && [[ ! -f "$HOST_PUBKEY_FILE" ]]; then
-    echo "Error: host public key '$HOST_PUBKEY_FILE' not found (needed to encrypt for the host / derive the upload path)."
+    && [[ ! -f "$HOST_RECIPIENT_FILE" ]]; then
+    echo "Error: host recipient '$HOST_RECIPIENT_FILE' not found (needed to encrypt for the host / derive the upload path)."
     exit 1
 fi
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 
-# Path-safe identifier for a host: OpenSSH's SHA256 fingerprint, made
-# base64url. Works on either the public or the private key file, and is
-# independent of the key's comment/whitespace, so both sides agree.
-ssh_fingerprint() {
-    ssh-keygen -l -f "$1" | awk '{print $2}' | sed 's/^SHA256://' | tr '+/' '-_' | tr -d '='
+# The QR code shown at boot carries the recipient in uppercase, and a pasted
+# copy can pick up line breaks. age only accepts the lowercase form.
+host_recipient() {
+    local recipient
+    recipient="$(tr -d '[:space:]' < "$HOST_RECIPIENT_FILE" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$recipient" != age1pq1* ]]; then
+        echo "Error: '$HOST_RECIPIENT_FILE' is not a post-quantum age recipient (age1pq1...)." >&2
+        exit 1
+    fi
+    printf '%s' "$recipient"
+}
+
+# Must match download_secrets.sh.
+recipient_fingerprint() {
+    printf '%s' "$1" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
 }
 
 encrypt() {
@@ -134,6 +156,11 @@ encrypt() {
     age_key_file="$tmpdir/age.key"
     echo "$AGE_KEY" > "$age_key_file"
     pubkey="$(age-keygen -y "$age_key_file")"
+    if [[ "$pubkey" != age1pq1* ]]; then
+        echo "Error: AGE_KEY is not a post-quantum key. Generate one with 'age-keygen -pq'."
+        exit 1
+    fi
+    host="$(host_recipient)"
 
     # Pack the secrets (skip repo metadata) and encrypt to a single binary blob.
     # COPYFILE_DISABLE stops macOS tar adding AppleDouble ._ entries.
@@ -144,7 +171,7 @@ encrypt() {
         . \
     | age -e \
         -r "$pubkey" \
-        -R "$HOST_PUBKEY_FILE" \
+        -r "$host" \
         -o "$OUTPUT_FILE"
 
     echo "Encrypted $SECRETS_DIR -> $OUTPUT_FILE"
@@ -177,7 +204,8 @@ upload() {
     fi
     : "${BUCKET:?BUCKET must be set for --upload}"
 
-    fingerprint="$(ssh_fingerprint "$HOST_PUBKEY_FILE")"
+    host="$(host_recipient)"
+    fingerprint="$(recipient_fingerprint "$host")"
     dest="s3://$BUCKET/$fingerprint/secrets"
 
     # AWS CLI reads credentials and (optionally) AWS_ENDPOINT_URL from the env.

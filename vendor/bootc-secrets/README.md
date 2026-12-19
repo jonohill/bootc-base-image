@@ -10,61 +10,73 @@ drift.
 ## How it works
 
 The whole secrets directory is packed into a single tar.gz and **age-encrypted
-to one binary blob**, to two age recipients:
+to one binary blob**, to two post-quantum age recipients (hybrid ML-KEM-768 +
+X25519, `age1pq1...`):
 
-- **your personal age key** — so you can always decrypt, edit and re-encrypt
+- **your personal age key**, so you can always decrypt, edit and re-encrypt
   locally;
-- **the host's public key** — so the host can decrypt its own secrets at boot,
-  with no operator interaction.
+- **the host's age recipient**, so the host can decrypt its own secrets at
+  boot, with no operator interaction.
 
-The host's age "key" is just its SSH host key: age can use an
-`ssh-ed25519` key directly as an identity. So `host.pub` is the contents of
-`/etc/ssh/ssh_host_ed25519_key.pub`, and the host decrypts with its matching
-private key.
+Both must be post-quantum. age refuses to mix PQ and classic recipients in one
+file, and a single X25519 recipient would leave the public blob open to
+harvest-now-decrypt-later. SSH keys have no PQ mode in age, so the host has a
+dedicated age identity rather than reusing its SSH host key.
+
+On first boot `bootc-secrets-keygen.service` generates
+`/var/lib/bootc-secrets/host.key` and `host.recipient` next to it.
+`show-host-identity.service` then prints the recipient to the console as a QR
+code, with the URL the blob must be uploaded to. Scan it and save the text as
+`host.recipient` in the consuming repo.
 
 The blob is stored in an **S3/R2 bucket**, under a path derived from
-the host's own key:
+the host's recipient:
 
 ```
-<bucket>/<host-key-fingerprint>/secrets
+<bucket>/<recipient-fingerprint>/secrets
 ```
-
-`<host-key-fingerprint>` is OpenSSH's SHA256 fingerprint of the host public
-key, made base64url (path-safe) — see below. Because it's derived purely from
-the key, the host computes the same path and fetches its own blob, with no
-per-host configuration beyond a base URL.
 
 At boot, `download-secrets.service` runs `download_secrets.sh`, which:
 
 1. reads its config from `/etc/bootc-secrets/config.env`;
 2. computes its fingerprint and downloads
    `$SECRETS_BASE_URL/<fingerprint>/secrets` over HTTP(S) with `curl`;
-3. decrypts the blob with the host key and unpacks the tar.gz into `/run`
+3. decrypts the blob with the host identity and unpacks the tar.gz into `/run`
    (tmpfs, so plaintext never touches disk and is gone on reboot);
 4. workloads then consume them, e.g. `EnvironmentFile=/run/myservice/env`.
 
-### The host-key fingerprint
+### The recipient fingerprint
 
-The path component is computed the same way on both sides:
+The path component is the base64url SHA-256 of the recipient string, computed
+the same way on both sides:
 
 ```sh
-ssh-keygen -l -f "$KEY" | awk '{print $2}' | sed 's/^SHA256://' | tr '+/' '-_' | tr -d '='
+printf '%s' "$recipient" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
 ```
 
-`ssh-keygen -l -f` works on **either** the public key (`host.pub`, used by
-`crypt.sh --upload`) or the **private** key (`/etc/ssh/ssh_host_ed25519_key`,
-used at boot) and yields the same value. It hashes the canonical key blob, so
-it's independent of the comment/whitespace, and the `tr`/`tr -d` turn standard
-base64 into base64url so the result is a stable, path-safe 43-char string.
+### The QR code
+
+A PQ recipient is about 1,960 characters, too long to copy off a console by
+hand. The QR code encodes it in uppercase so qrencode can use alphanumeric
+mode, giving a code 65 rows tall. The console needs about 140x66 characters to
+show it, which a 1080p framebuffer console provides and an 80x25 VGA text
+console does not. `crypt.sh` lowercases the recipient, since age rejects the
+uppercase form. The same output is in the journal
+(`journalctl -u show-host-identity`), and the recipient is in
+`/var/lib/bootc-secrets/host.recipient`.
 
 ## Layout
 
 ```
 crypt.sh                       # local pack/encrypt/decrypt/rotate + upload tool
 install/
+  bootc-secrets-keygen.sh      # first-boot host age identity
+  bootc-secrets-keygen.service
   download_secrets.sh          # boot-time download + decrypt to /run
-  download-secrets.service     # systemd oneshot unit
-  install.sh                   # installs age + the above, enables the unit
+  download-secrets.service
+  show-host-identity.sh        # prints the recipient QR and blob URL
+  show-host-identity.service
+  install.sh                   # installs age, qrencode + the above, enables units
 secrets-template/              # copy into a consuming repo as secrets/
   .gitignore                   # keep only metadata local; nothing else committed
   README.md
@@ -77,12 +89,14 @@ This repo is meant to be **vendored** into a host-image repo via
 
 ### 1. Per-host key material
 
-In the consuming repo root, add `host.pub` — the host's SSH public key:
+You need age 1.3.0 or later locally, and a post-quantum personal key:
 
 ```sh
-# On the host (or from a key you generated for it):
-cat /etc/ssh/ssh_host_ed25519_key.pub > host.pub
+age-keygen -pq -o ~/age.key
 ```
+
+Boot the host once. Scan the QR code it prints and save the text in the
+consuming repo root as `host.recipient` (case and line breaks don't matter).
 
 Copy `secrets-template/` to `secrets/` in the consuming repo, then add one
 directory per service, encrypt and upload:
@@ -99,9 +113,9 @@ export BUCKET=my-secrets-bucket
 AGE_KEY="$(cat ~/age.key)" vendor/bootc-secrets/crypt.sh --encrypt --upload
 ```
 
-This writes the blob to `s3://$BUCKET/<host-key-fingerprint>/secrets`. The
+This writes the blob to `s3://$BUCKET/<recipient-fingerprint>/secrets`. The
 plaintext and the encrypted blob both stay out of git (see the template
-`.gitignore`); only `host.pub` and metadata are worth committing.
+`.gitignore`); only `host.recipient` and metadata are worth committing.
 
 You can also split the steps: `--encrypt` (writes `secrets.age` locally),
 then `--upload` on its own to push an existing blob. `--decrypt` unpacks the
@@ -109,11 +123,11 @@ local blob back into `secrets/` for editing.
 
 ### 2. Install during the image build
 
-In the `Containerfile` (prerequisites: `curl jq tar` — `curl` and `tar` are
-also used at boot):
+In the `Containerfile` (prerequisites: `curl tar openssl`, all used at boot,
+and EPEL enabled on dnf systems for `age` and `qrencode`):
 
 ```dockerfile
-RUN dnf install -y jq   # plus curl, tar (usually present)
+RUN dnf install -y epel-release
 COPY vendor/bootc-secrets/install /tmp/bootc-secrets-install
 RUN /tmp/bootc-secrets-install/install.sh && rm -rf /tmp/bootc-secrets-install
 
@@ -123,8 +137,9 @@ RUN mkdir -p /etc/bootc-secrets && \
 ```
 
 `config.env` keys: `SECRETS_BASE_URL` (required — the bucket base URL; the
-fingerprint and `/secrets` are appended), `HOST_KEY_PATH` (default
-`/etc/ssh/ssh_host_ed25519_key`).
+fingerprint and `/secrets` are appended), `HOST_IDENTITY` (default
+`/var/lib/bootc-secrets/host.key`), `HOST_KEY_PATH` (default
+`/etc/ssh/ssh_host_ed25519_key`, used only for the legacy fallback below).
 
 The boot download is an unauthenticated `curl` GET, so the bucket must be
 **public-read**. That's safe because the blob is age-encrypted and the path is
@@ -143,15 +158,32 @@ Requires=download-secrets.service
 
 ## Rotating
 
-If the host key changes, update `host.pub`, then re-encrypt and re-upload to
-the new key:
+If the host identity changes (for example after a reinstall wipes `/var`),
+save the new recipient as `host.recipient`, then re-encrypt and re-upload:
 
 ```sh
 AGE_KEY="$(cat ~/age.key)" vendor/bootc-secrets/crypt.sh --rotate --upload
 ```
 
-Note the upload path is keyed by the host fingerprint, so a new host key means
-a **new object path**; the old blob (if any) can be deleted separately.
+The upload path is keyed by the recipient fingerprint, so a new host identity
+means a **new object path**; the old blob (if any) can be deleted separately.
+
+### Migrating from SSH host keys and X25519
+
+Earlier versions encrypted to the host's `ssh-ed25519` key and a classic
+`age1...` personal key, at `<ssh-fingerprint>/secrets`. Until a blob exists at the post-quantum path,
+`download_secrets.sh` falls back to that path and decrypts with
+`HOST_KEY_PATH` (default `/etc/ssh/ssh_host_ed25519_key`), logging a warning.
+Hosts keep their secrets across the upgrade. To migrate a host:
+
+1. Deploy this version and save the host's new `host.recipient`. Delete
+   `host.pub`.
+2. Decrypt with the old key:
+   `AGE_KEY="$(cat ~/age-old.key)" vendor/bootc-secrets/crypt.sh --decrypt`.
+3. Encrypt and upload with a PQ key:
+   `AGE_KEY="$(cat ~/age.key)" vendor/bootc-secrets/crypt.sh --encrypt --upload`.
+4. Delete the old object, and rotate the secret values themselves: the old
+   blob was public and may already have been copied.
 
 ## Vendoring with git subtree
 

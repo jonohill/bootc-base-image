@@ -6,4 +6,4 @@ plaintext stays local, and the encrypted blob lives in the object store, not
 git.
 
 Use `crypt.sh --encrypt --upload` to pack, encrypt and upload, run from the
-repo root. Use `--rotate` if the host key changes (then `--upload` again).
+repo root. Use `--rotate` if the host's `host.recipient` changes (then `--upload` again).

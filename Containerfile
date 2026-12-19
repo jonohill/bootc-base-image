@@ -19,7 +19,7 @@ RUN chmod 0755 /usr/local/sbin/*.sh /usr/local/sbin/bind-quadlet-images \
 
 RUN useradd --create-home --groups wheel jono && \
     chmod 0440 /etc/sudoers.d/jono && \
-    systemctl enable randomize-passwords.service show-host-key.service
+    systemctl enable randomize-passwords.service
 
 COPY vendor/bootc-secrets/install /tmp/bootc-secrets-install
 RUN /tmp/bootc-secrets-install/install.sh && rm -rf /tmp/bootc-secrets-install
