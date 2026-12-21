@@ -1,4 +1,4 @@
-FROM quay.io/almalinuxorg/almalinux-bootc:10.3.20261213.0
+FROM quay.io/almalinuxorg/almalinux-bootc:10.3.20261219.0
 
 COPY root/ /
 
